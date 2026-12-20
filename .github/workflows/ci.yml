@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install libsndfile
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install libsndfile pkgconf
+          else
+            sudo apt-get update
+            sudo apt-get install -y libsndfile1-dev pkg-config
+          fi
+      - name: Build and test
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export CC=clang
+          else
+            export CC=gcc
+          fi
+          make test CFLAGS="-std=c11 -O2 -g -Wall -Wextra -Wpedantic -Wconversion -Werror"
+      - name: Test with AddressSanitizer and UndefinedBehaviorSanitizer
+        if: runner.os == 'macOS'
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          make clean
+          make test CC=clang CFLAGS="-std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+                    LFLAGS="-fsanitize=address,undefined"
