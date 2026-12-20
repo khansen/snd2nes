@@ -20,16 +20,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
+#include <stdint.h>
+
+#include "snd2nes.h"
 
 /**
   Prints \a size bytes of data defined by \a buf to \a out.
 */
 static void print_chunk(FILE *out, const char *label,
-                        const unsigned char *buf, int size, int cols)
+                        const unsigned char *buf, size_t size, size_t cols)
 {
-    int i, j, m;
-    int pos = 0;
+    size_t i, j, m;
+    size_t pos = 0;
     if (label)
         fprintf(out, "%s:\n", label);
     for (i = 0; i < size / cols; ++i) {
@@ -47,73 +49,56 @@ static void print_chunk(FILE *out, const char *label,
     }
 }
 
-static void convert_to_dmc(SF_INFO *info, short *frames,
-                           float samplerate, unsigned char *delta_ctr_load_out,
-                           unsigned char **data_out, int *size_out)
+/* Store the bits least significant first, padding each sample to 64 bytes. */
+static int convert_to_dmc(const SF_INFO *info, const short *frames, float step,
+                          unsigned char **data, size_t *size)
 {
-    unsigned char bit;
-    unsigned char encoded;
-    short prev, curr;
-    float pos, step;
-    int bitcount;
-    unsigned char *buf;
-    int buf_size;
-    step = samplerate / info->samplerate;
-    encoded = 0;
-    bit = 0;
-    prev = 0;
-    bitcount = 0;
-    buf_size = 1024;
-    buf = (unsigned char *)malloc(buf_size);
-    for (pos = 0 ; pos < info->frames; prev = curr, pos += step, ++bitcount) {
-        if (!(bitcount & 7) && bitcount) {
-            if ((bitcount / 8) >= buf_size) {
-                buf_size += 1024;
-                buf = (unsigned char *)realloc(buf, buf_size);
+    if (!isfinite(step) || step <= 0) {
+        fprintf(stderr, "snd2nes: invalid pitch adjustment\n");
+        return 0;
+    }
+
+    size_t capacity = 0;
+    size_t bits = 0;
+    short prev = 0;
+    unsigned int bit = 0;
+    float pos = 0;
+    while ((double)pos < (double)info->frames) {
+        if (bits / 8 == capacity) {
+            size_t next = capacity ? capacity * 2 : 1024;
+            unsigned char *buf = realloc(*data, next);
+            if (!buf) {
+                fprintf(stderr, "snd2nes: cannot allocate sample buffer\n");
+                return 0;
             }
-            buf[(bitcount-1) / 8] = encoded;
-            encoded = 0;
+            memset(buf + capacity, 0, next - capacity);
+            *data = buf;
+            capacity = next;
         }
-        curr = frames[(int)pos * info->channels];
-        if (curr < prev)
-            bit = 0;
-        else if (curr > prev)
-            bit = 1;
-        else
-            bit = bit ^ 1;
-        encoded |= bit << (bitcount & 7);
-    }
-    /* pad to 64-byte boundary */
-    while (bitcount & 511) {
-        if (!(bitcount & 7)) {
-            if ((bitcount / 8) >= buf_size) {
-                buf_size += 1024;
-                buf = (unsigned char *)realloc(buf, buf_size);
-            }
-            buf[(bitcount-1) / 8] = encoded;
-            encoded = 0;
+        short curr = frames[(size_t)pos * (size_t)info->channels];
+        bit = curr == prev ? bit ^ 1u : (unsigned int)(curr > prev);
+        (*data)[bits / 8] |= (unsigned char)(bit << (bits % 8));
+        ++bits;
+        prev = curr;
+
+        float next_pos = pos + step;
+        if (next_pos == pos) {
+            fprintf(stderr, "snd2nes: pitch adjustment cannot advance through sample\n");
+            return 0;
         }
-        bit = 0; /*bit ^ 1;*/
-        encoded |= bit << (bitcount & 7);
-        ++bitcount;
+        pos = next_pos;
     }
-    if ((bitcount / 8) >= buf_size) {
-        buf_size += 1024;
-        buf = (unsigned char *)realloc(buf, buf_size);
-    }
-    buf[(bitcount-1) / 8] = encoded;
-    *data_out = buf;
-    *size_out = bitcount / 8;
-    *delta_ctr_load_out = (frames[0] + 0x8000) / 256;
+    *size = ((bits + 511) / 512) * 64;
+    return 1;
 }
 
-static float note_hz(int note)
+static float note_hz(double note)
 {
-    return pow(2, (note - 57) / 12.0) * 440;
+    return (float)(pow(2, (note - 57) / 12.0) * 440);
 }
 
 static void print_sample_table(const char *table_label, const char *sample_label_prefix,
-                               const unsigned char *delta_ctr_loads, FILE *out)
+                               unsigned char initial_level, FILE *out)
 {
     static const unsigned char freqs[] = {
         0,0,
@@ -161,62 +146,87 @@ static void print_sample_table(const char *table_label, const char *sample_label
         int note = i + 55;
         int j = note % 12;
         fprintf(out, ".db $%.2X,$%.2X,(%s%d-$C000)/64,(%s%d-%s%d)/16-1 ; %.2X=%c%c%d\n",
-                f, delta_ctr_loads[s], sample_label_prefix, s, sample_label_prefix,
+                f, initial_level, sample_label_prefix, s, sample_label_prefix,
                 s+1, sample_label_prefix, s, i, letters[j*2], letters[j*2+1], note / 12);
     }
 }
 
-int snd2nes(const char *input_filename, int note_delta,
-            int hz_delta, int multi, FILE *out)
+int snd2nes(const char *input_filename, const char *output_filename,
+            int note_delta, int hz_delta, int multi, int verbose)
 {
-    short *frames;
-    SNDFILE *sf;
-    SF_INFO info;
-    sf_count_t count;
-    int i;
-    unsigned char delta_ctr_loads[5];
-    unsigned char *bufs[5];
-    int sizes[5];
-
-    info.format = 0;
-    sf = sf_open(input_filename, SFM_READ, &info);
-    if (!sf)
-        return 1;
-
-    frames = (short *)malloc(info.channels * info.frames * sizeof(short));
-    count = sf_readf_short(sf, frames, info.frames);
-    assert(count == info.frames);
-
-    for (i = 0; i < (multi ? 5 : 1); ++i) {
-        static const int base_note = 12*8;
-        float base_hz = note_hz(base_note) + hz_delta;
-        float hz = note_hz(base_note + note_delta - i);
-	convert_to_dmc(&info, frames, 1 * (hz / base_hz) * info.samplerate,
-                       &delta_ctr_loads[i], &bufs[i], &sizes[i]);
+    SF_INFO info = {0};
+    SNDFILE *sf = sf_open(input_filename, SFM_READ, &info);
+    if (!sf) {
+        fprintf(stderr, "snd2nes: failed to open '%s' for reading\n", input_filename);
+        return EXIT_FAILURE;
     }
-    free(frames);
-    sf_close(sf);
+    if (info.frames <= 0 || info.channels <= 0 || info.samplerate <= 0 ||
+        (uintmax_t)info.frames > SIZE_MAX / sizeof(short) / (size_t)info.channels) {
+        fprintf(stderr, "snd2nes: empty or invalid audio input\n");
+        sf_close(sf);
+        return EXIT_FAILURE;
+    }
 
+    short *frames = malloc((size_t)info.frames * (size_t)info.channels * sizeof(short));
+    if (!frames) {
+        fprintf(stderr, "snd2nes: cannot allocate audio buffer\n");
+        sf_close(sf);
+        return EXIT_FAILURE;
+    }
+    sf_count_t count = sf_readf_short(sf, frames, info.frames);
+    if (sf_close(sf) != 0 || count != info.frames) {
+        fprintf(stderr, "snd2nes: failed to read '%s'\n", input_filename);
+        free(frames);
+        return EXIT_FAILURE;
+    }
+
+    const int samples = multi ? 5 : 1;
+    unsigned char *bufs[5] = {0};
+    size_t sizes[5];
+    unsigned char initial_level = (unsigned char)((frames[0] + 0x8000) / 256);
+    float base_hz = note_hz(96) + (float)hz_delta;
+    float rate = (float)info.samplerate;
+    int result = EXIT_FAILURE;
+    for (int i = 0; i < samples; ++i) {
+        float hz = note_hz(96.0 + note_delta - i);
+        /* Keep the original single-precision rounding at the playback rate. */
+        float step = (hz / base_hz) * rate / rate;
+        if (!convert_to_dmc(&info, frames, step, &bufs[i], &sizes[i]))
+            goto cleanup;
+    }
+
+    FILE *out = output_filename ? fopen(output_filename, "w") : stdout;
+    if (!out) {
+        fprintf(stderr, "snd2nes: failed to open '%s' for writing\n", output_filename);
+        goto cleanup;
+    }
+    if (verbose)
+        printf("; converted %lld frames into %d sample(s)\n", (long long)count, samples);
     if (multi)
         fprintf(out, ".public dmc_sample_table\n");
-
-    for (i = 0; i < (multi ? 5 : 1); ++i) {
+    for (int i = 0; i < samples; ++i) {
         char label[32];
-        sprintf(label, "sample%d", i);
+        snprintf(label, sizeof label, "sample%d", i);
         print_chunk(out, label, bufs[i], sizes[i], 16);
     }
-    if (multi)
-        fprintf(out, "sample%d:\n", 5);
-
     if (multi) {
-        print_sample_table("dmc_sample_table", "sample", delta_ctr_loads, out);
+        fprintf(out, "sample5:\n");
+        print_sample_table("dmc_sample_table", "sample", initial_level, out);
     } else {
         fprintf(out, "; values to write to $4010-$4013\n");
-        fprintf(out, ".db $0F,$%.2X,(sample0-$C000)/64,$%.2X\n",
-                delta_ctr_loads[0], sizes[0]/16-1);
+        fprintf(out, ".db $0F,$%.2X,(sample0-$C000)/64,$%.2zX\n",
+                (unsigned int)initial_level, sizes[0] / 16 - 1);
     }
+    int failed = ferror(out);
+    if (fclose(out) != 0 || failed) {
+        fprintf(stderr, "snd2nes: failed to write output\n");
+        goto cleanup;
+    }
+    result = EXIT_SUCCESS;
 
-    for (i = 0; i < (multi ? 5 : 1); ++i)
+cleanup:
+    for (int i = 0; i < samples; ++i)
         free(bufs[i]);
-    return 0;
+    free(frames);
+    return result;
 }
